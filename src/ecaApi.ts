@@ -62,6 +62,9 @@ export const chatAskQuestion = new rpc.RequestType<p.AskQuestionParams, p.AskQue
 export const rewritePrompt = new rpc.RequestType<p.RewritePromptParams, p.RewritePromptResponse, void>('rewrite/prompt');
 export const rewriteContentReceived = new rpc.NotificationType<p.RewriteContentReceivedParams>('rewrite/contentReceived');
 
+// Audio
+export const audioTranscribe = new rpc.RequestType<p.AudioTranscribeParams, p.AudioTranscribeResult, void>('audio/transcribe');
+
 // Background Jobs
 export const jobsUpdated = new rpc.NotificationType<p.JobsUpdatedParams>('jobs/updated');
 export const jobsList = new rpc.RequestType<{}, p.JobsListResult, void>('jobs/list');

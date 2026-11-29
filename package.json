@@ -84,6 +84,16 @@
             "type": "string",
             "default": "",
             "markdownDescription": "Model variant for inline chat prompts. Empty uses the server `chatInline` config or the chat defaults."
+          },
+          "eca.dictation.recordCommand": {
+            "type": "string",
+            "default": "",
+            "markdownDescription": "The command recording the microphone for voice dictation. Empty finds a recorder: `ffmpeg`, else sox's `rec`, else `arecord`, looked up in your shell's `PATH`. Otherwise a command line that records 16 kHz mono 16-bit PCM WAV into the `${file}` placeholder and stops on SIGINT (or on `q` on its stdin for `ffmpeg`), e.g. `rec -q -c 1 -r 16000 -b 16 ${file}`. Quote arguments with spaces."
+          },
+          "eca.dictation.ffmpegInput": {
+            "type": "string",
+            "default": "",
+            "markdownDescription": "The input arguments `ffmpeg` records from for voice dictation, when it's the recorder. Empty picks the default microphone: `-f pulse -i default` (or `alsa`) on Linux, `-f avfoundation -i :default` on macOS and the first `dshow` audio device on Windows. E.g. `-f avfoundation -i :1` or `-f dshow -i \"audio=Microphone (USB)\"`."
           }
         }
       }

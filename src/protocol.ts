@@ -625,3 +625,20 @@ export interface JobsKillParams {
 export interface JobsKillResult {
     killed: boolean;
 }
+
+// Audio transcribe (voice dictation)
+
+export interface AudioTranscribeParams {
+    chatId?: string;
+    model?: string;
+    /** The recording, base64-encoded. */
+    audio: string;
+    mimeType: string;
+    language?: string;
+}
+
+export interface AudioTranscribeResult {
+    text: string;
+    provider: string;
+    model?: string;
+}

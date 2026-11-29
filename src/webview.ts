@@ -9,6 +9,7 @@ import * as util from './util';
 import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
+import { AudioRecorder } from './audio-recorder';
 
 // Messages the extension answers on its own. Everything else is forwarded to
 // the server and only makes sense while it is running.
@@ -22,7 +23,11 @@ function isEditorOnlyMessage(type: string): boolean {
 // Request/response messages whose webview callers handle an `error` envelope
 // (see their try/catch blocks in resolveWebviewView). Other requests are just
 // dropped and left to the webview-side timeout, as their callers don't.
-const errorEnvelopeMessages = new Set(['chat/list', 'chat/open', 'mcp/addServer', 'mcp/removeServer']);
+const errorEnvelopeMessages = new Set(['chat/list', 'chat/open', 'mcp/addServer', 'mcp/removeServer', 'audio/transcribe']);
+
+function errorMessage(err: unknown): string {
+    return (err instanceof Error ? err.message : String(err ?? '')) || 'Unknown error';
+}
 
 export class EcaWebviewProvider implements vscode.WebviewViewProvider {
     public providerId = 'eca.webview';
@@ -32,14 +37,36 @@ export class EcaWebviewProvider implements vscode.WebviewViewProvider {
     // Cache so a webview that mounts after the server already pushed
     // config/updated still gets the model/agent list on replay.
     private _lastConfigParams?: protocol.ConfigUpdatedParams;
+    // Voice dictation: webviews can't use the microphone, so we record.
+    private readonly _recorder: AudioRecorder;
+    private _recorderEnv?: Promise<{ [key: string]: string | undefined }>;
 
     constructor(
         private readonly context: vscode.ExtensionContext,
         private readonly _channel: vscode.OutputChannel,
-    ) {}
+    ) {
+        this._recorder = new AudioRecorder((msg) => this._channel.appendLine(msg));
+    }
 
     get webview() {
         return this._webview;
+    }
+
+    dispose() {
+        // Never leave a recorder running or a recording on disk.
+        this._recorder.dispose();
+    }
+
+    // The user's shell PATH, as VS Code launched from a desktop may lack
+    // entries where ffmpeg & co live. Loaded once.
+    private recorderEnv() {
+        this._recorderEnv ??= util.getUserShellEnv()
+            .catch((err) => {
+                this._channel.appendLine(`[VSCODE] dictation: could not load user shell env (${err}), using process env`);
+                return {};
+            })
+            .then((shellEnv) => ({ ...process.env, ...shellEnv }));
+        return this._recorderEnv;
     }
 
     resolveWebviewView(
@@ -61,6 +88,10 @@ export class EcaWebviewProvider implements vscode.WebviewViewProvider {
         };
 
         this._webview.html = this.getWebviewContent(this._webview, extensionUri);
+
+        webviewView.onDidDispose(() => {
+            void this._recorder.cancel();
+        });
 
         this._webview.onDidReceiveMessage(async message => {
             // The webview sends server-bound messages as soon as it mounts
@@ -87,6 +118,12 @@ export class EcaWebviewProvider implements vscode.WebviewViewProvider {
                     this.sessionChanged(session);
                     this.handleNewStatus(session.server.status);
                     this.configUpdated(this._lastConfigParams);
+                    // A (re)loaded webview has no dictation going on.
+                    void this._recorder.cancel();
+                    this._webview?.postMessage({
+                        type: 'editor/capabilities',
+                        data: { dictation: { recorder: 'host' } },
+                    });
                     // get opened editor file path
                     const editor = vscode.window.activeTextEditor;
                     if (editor) {
@@ -484,6 +521,73 @@ export class EcaWebviewProvider implements vscode.WebviewViewProvider {
                 case 'editor/openUrl': {
                     const url = vscode.Uri.parse(message.data.url);
                     vscode.env.openExternal(url);
+                    return;
+                }
+                // Voice dictation. The webview can't use the microphone, so
+                // it asks us to record (see `editor/capabilities`). Never log
+                // the audio or transcripts: sizes and durations only.
+                case 'editor/startAudioRecording': {
+                    const requestId = message.data?.requestId;
+                    try {
+                        const config = vscode.workspace.getConfiguration('eca.dictation');
+                        await this._recorder.start({
+                            recordCommand: config.get<string>('recordCommand', ''),
+                            ffmpegInput: config.get<string>('ffmpegInput', ''),
+                            env: await this.recorderEnv(),
+                        });
+                        this._webview?.postMessage({ type: 'editor/startAudioRecording', data: { requestId } });
+                    } catch (err) {
+                        this._channel.appendLine(`[VSCODE] dictation: could not start recording: ${errorMessage(err)}`);
+                        this._webview?.postMessage({
+                            type: 'editor/startAudioRecording',
+                            data: { requestId, error: { message: errorMessage(err) } },
+                        });
+                    }
+                    return;
+                }
+                case 'editor/stopAudioRecording': {
+                    const requestId = message.data?.requestId;
+                    try {
+                        const { audio, mimeType } = await this._recorder.stop();
+                        this._webview?.postMessage({
+                            type: 'editor/stopAudioRecording',
+                            data: { requestId, audio, mimeType },
+                        });
+                    } catch (err) {
+                        this._webview?.postMessage({
+                            type: 'editor/stopAudioRecording',
+                            data: { requestId, error: { message: errorMessage(err) } },
+                        });
+                    }
+                    return;
+                }
+                case 'editor/cancelAudioRecording': {
+                    await this._recorder.cancel();
+                    return;
+                }
+                case 'audio/transcribe': {
+                    let session = s.getSession()!;
+                    const { requestId, chatId, model, audio, mimeType, language } = message.data;
+                    const params: protocol.AudioTranscribeParams = { audio, mimeType };
+                    if (chatId !== undefined) { params.chatId = chatId; }
+                    if (model !== undefined) { params.model = model; }
+                    if (language !== undefined) { params.language = language; }
+                    const startedAt = Date.now();
+                    try {
+                        // No timeout here: the webview gives up after its own.
+                        const result = await session.server.connection.sendRequest(ecaApi.audioTranscribe, params);
+                        this._channel.appendLine(`[VSCODE] dictation: transcribed ${audio?.length ?? 0} base64 chars into ${result?.text?.length ?? 0} chars in ${Date.now() - startedAt}ms`);
+                        this._webview?.postMessage({
+                            type: 'audio/transcribe',
+                            data: { requestId, ...result },
+                        });
+                    } catch (err) {
+                        this._channel.appendLine(`[VSCODE] dictation: transcription failed: ${errorMessage(err)}`);
+                        this._webview?.postMessage({
+                            type: 'audio/transcribe',
+                            data: { requestId, error: { code: 'rpc_error', message: errorMessage(err) } },
+                        });
+                    }
                     return;
                 }
                 case 'jobs/list': {

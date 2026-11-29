@@ -166,6 +166,8 @@ async function activate(context: vscode.ExtensionContext) {
 		vscode.window.registerWebviewViewProvider(webviewProvider.providerId, webviewProvider, {
 			webviewOptions: { retainContextWhenHidden: true },
 		}),
+		// Discards a running dictation recording on deactivation.
+		webviewProvider,
 		...commands.registerVSCodeCommands({
 			server: server,
 			webviewProvider: webviewProvider,
