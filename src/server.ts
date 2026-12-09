@@ -154,7 +154,9 @@ class EcaServer {
                         // version cache so the next start re-downloads a fresh
                         // binary instead of reusing the broken one forever.
                         this.log('[VSCODE] server killed with SIGKILL, likely macOS code signature validation, invalidating downloaded server so the next start fetches a fresh one');
-                        this._serverPathFinder.invalidateCache();
+                        this._serverPathFinder.invalidateCache().catch((err) => {
+                            this.log(`[VSCODE] could not invalidate downloaded server: ${err}`);
+                        });
                     }
                     this.changeStatus(EcaServerStatus.Failed);
                 }
@@ -307,7 +309,72 @@ const artifacts: { [key: string]: any } = {
 };
 
 const versionFileName = 'eca-version';
+const versionsDirName = 'versions';
+const stageDirPrefix = '.eca-stage-';
+// Downloads and stage dirs older than this count as abandoned; younger ones
+// may belong to a download still running in another window.
+const staleDownloadMs = 60 * 60 * 1000;
 
+// Compares two versions (e.g. `0.60.0`) segment by segment, numerically.
+// Returns undefined when either is not made of numeric segments, so callers
+// never act on (e.g. delete) something they can't order.
+function compareVersions(a: string, b: string): number | undefined {
+    const parse = (v: string) => {
+        const segments = v.replace(/^v/, '').split('.');
+        return segments.every((s) => /^\d+$/.test(s)) ? segments.map(Number) : undefined;
+    };
+    const x = parse(a);
+    const y = parse(b);
+    if (!x || !y) {
+        return undefined;
+    }
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+        const diff = (x[i] ?? 0) - (y[i] ?? 0);
+        if (diff !== 0) {
+            return Math.sign(diff);
+        }
+    }
+    return 0;
+}
+
+// Whether one of the process command lines runs `p`: a directory (with a
+// trailing separator, matching anything inside it) or a file. A file must be
+// followed by whitespace or the end of the command line, so `<ext>/eca` doesn't
+// match `<ext>/eca-version`. Matching more than needed only keeps a binary
+// longer.
+function commandsRun(commands: string[], p: string): boolean {
+    const isDir = p.endsWith(path.sep);
+    return commands.some((command) => {
+        for (let i = command.indexOf(p); i !== -1; i = command.indexOf(p, i + 1)) {
+            const next = command[i + p.length];
+            if (isDir || next === undefined || /\s/.test(next)) {
+                return true;
+            }
+        }
+        return false;
+    });
+}
+
+async function pathExists(p: string): Promise<boolean> {
+    return fs.promises
+        .stat(p)
+        .then(() => true)
+        .catch((err) => {
+            if (err.code !== 'ENOENT') {
+                throw err;
+            }
+            return false;
+        });
+}
+
+// Each server version is installed in its own directory,
+// `<ext>/versions/<version>/<eca|eca.exe|eca.jar>`, and `<ext>/eca-version`
+// points to the current one. The extension dir is shared by every VS Code
+// window and each window runs its own server, so installing a new version
+// must never replace, move or delete a binary another window's server runs:
+// on POSIX that server would keep running an unlinked file, which on macOS
+// makes tccd deny it file access (eca-emacs#355). Old versions are deleted
+// only once no process runs them.
 class EcaServerPathFinder {
 
     constructor(
@@ -323,7 +390,7 @@ class EcaServerPathFinder {
         return artifacts[platform]?.[arch] ?? 'eca.jar';
     }
 
-    private getExtensionServerPath(
+    private getServerBinaryName(
         platform: string = process.platform,
         arch: string = process.arch
     ): string {
@@ -331,7 +398,40 @@ class EcaServerPathFinder {
         if (path.extname(name).toLowerCase() !== '.jar') {
             name = platform === 'win32' ? 'eca.exe' : 'eca';
         }
-        return path.join(this._context.extensionPath, name);
+        return name;
+    }
+
+    // Where the server got installed before each version had its own
+    // directory. Servers started back then may still run it.
+    private getLegacyServerPath(): string {
+        return path.join(this._context.extensionPath, this.getServerBinaryName());
+    }
+
+    private getVersionsDir(): string {
+        return path.join(this._context.extensionPath, versionsDirName);
+    }
+
+    private getVersionDir(version: string): string {
+        return path.join(this.getVersionsDir(), version);
+    }
+
+    private getServerPath(version: string): string {
+        return path.join(this.getVersionDir(version), this.getServerBinaryName());
+    }
+
+    // The binary of the current version if installed, else the legacy one.
+    private async getInstalledServerPath(currentVersion?: string): Promise<string | undefined> {
+        if (currentVersion) {
+            const serverPath = this.getServerPath(currentVersion);
+            if (await pathExists(serverPath)) {
+                return serverPath;
+            }
+        }
+        const legacyPath = this.getLegacyServerPath();
+        if (await pathExists(legacyPath)) {
+            return legacyPath;
+        }
+        return undefined;
     }
 
     private downloadFile(url: string, destPath: string): Promise<void> {
@@ -436,62 +536,85 @@ class EcaServerPathFinder {
         });
     }
 
-    private async installServerBinary(downloadPath: string, serverPath: string): Promise<void> {
-        const extensionPath = this._context.extensionPath;
-        const binaryName = path.basename(serverPath);
-        const stageDir = path.join(extensionPath, `.eca-stage-${process.pid}-${Date.now()}`);
-        const stagedBinary = path.join(stageDir, binaryName);
+    // Extracts the server binary of the downloaded zip into `extractDir`,
+    // verifies it and returns its path.
+    private async extractServerBinary(zipPath: string, extractDir: string, binaryName: string): Promise<string> {
+        const stagedBinary = path.join(extractDir, binaryName);
         const entrySizes = new Map<string, number>();
         const canFallback = process.platform !== 'win32';
         let usedFallback = false;
         try {
-            try {
-                await this.extractToStage(downloadPath, stageDir, entrySizes);
-            } catch (err) {
-                if (!canFallback) {
-                    throw err;
-                }
-                this._channel.appendLine(`Extraction failed (${err}), retrying with system unzip...`);
-                await this.systemUnzip(downloadPath, stageDir);
-                usedFallback = true;
+            await this.extractToStage(zipPath, extractDir, entrySizes);
+        } catch (err) {
+            if (!canFallback) {
+                throw err;
             }
-            let ok = await this.extractedBinaryOk(stagedBinary, entrySizes.get(binaryName));
-            if (!ok && canFallback && !usedFallback) {
-                this._channel.appendLine('Extracted binary looks corrupted, retrying with system unzip...');
-                await fs.promises.rm(stagedBinary, { force: true });
-                await this.systemUnzip(downloadPath, stageDir);
-                ok = await this.extractedBinaryOk(stagedBinary, entrySizes.get(binaryName));
-            }
-            if (!ok) {
-                throw new Error(`Extracted ${binaryName} is corrupted or missing (does not match the size declared by the zip)`);
-            }
-            if (path.extname(serverPath) === '') {
-                await fs.promises.chmod(stagedBinary, 0o775);
-            }
-            // Atomic install: rename swaps the directory entry in one step, so
-            // nothing can ever observe a partially written binary and the
-            // previous binary stays intact until the swap.
-            try {
-                await fs.promises.rename(stagedBinary, serverPath);
-            } catch {
-                // Windows can refuse to rename over an existing/locked exe.
-                await fs.promises.rm(serverPath, { force: true });
-                await fs.promises.rename(stagedBinary, serverPath);
-            }
-            this._channel.appendLine(`ECA server binary installed at ${serverPath}`);
-        } finally {
-            await fs.promises.rm(stageDir, { recursive: true, force: true }).catch(() => { });
+            this._channel.appendLine(`Extraction failed (${err}), retrying with system unzip...`);
+            await this.systemUnzip(zipPath, extractDir);
+            usedFallback = true;
         }
+        let ok = await this.extractedBinaryOk(stagedBinary, entrySizes.get(binaryName));
+        if (!ok && canFallback && !usedFallback) {
+            this._channel.appendLine('Extracted binary looks corrupted, retrying with system unzip...');
+            await fs.promises.rm(stagedBinary, { force: true });
+            await this.systemUnzip(zipPath, extractDir);
+            ok = await this.extractedBinaryOk(stagedBinary, entrySizes.get(binaryName));
+        }
+        if (!ok) {
+            throw new Error(`Extracted ${binaryName} is corrupted or missing (does not match the size declared by the zip)`);
+        }
+        if (path.extname(binaryName) === '') {
+            await fs.promises.chmod(stagedBinary, 0o775);
+        }
+        return stagedBinary;
     }
 
-    private async cleanupStaleStageDirs(extensionPath: string): Promise<void> {
+    // Puts the verified staged binary at the versioned `serverPath` in one
+    // atomic step that never replaces an existing file: nothing can observe a
+    // partially written binary, and a binary installed already (e.g. by
+    // another window, whose server may run it) is kept as is.
+    private async installServerBinary(stagedBinary: string, serverPath: string): Promise<void> {
+        await fs.promises.mkdir(path.dirname(serverPath), { recursive: true });
         try {
-            for (const entry of await fs.promises.readdir(extensionPath)) {
-                if (entry.startsWith('.eca-stage-')) {
-                    await fs.promises.rm(path.join(extensionPath, entry), { recursive: true, force: true });
-                }
+            // Fails with EEXIST instead of replacing the target.
+            await fs.promises.link(stagedBinary, serverPath);
+        } catch (err: any) {
+            if (err?.code !== 'EEXIST' && !(await pathExists(serverPath))) {
+                // Hard links unsupported here (e.g. some file systems).
+                await fs.promises.rename(stagedBinary, serverPath);
+            } else {
+                this._channel.appendLine(`ECA server binary already installed at ${serverPath}, keeping it`);
+                return;
             }
-        } catch { /* best-effort */ }
+        }
+        this._channel.appendLine(`ECA server binary installed at ${serverPath}`);
+    }
+
+    // Deletes what downloads left behind over an hour ago: their stage dirs,
+    // and the zip downloaded into the extension dir before each download had
+    // its own stage dir. Recent ones may belong to a download still running
+    // in another window.
+    private async cleanupStaleDownloads(extensionPath: string): Promise<void> {
+        const artifactName = this.getArtifactName();
+        let entries: string[];
+        try {
+            entries = await fs.promises.readdir(extensionPath);
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
+            if (!entry.startsWith(stageDirPrefix) &&
+                !(entry === artifactName && path.extname(entry) === '.zip')) {
+                continue;
+            }
+            const entryPath = path.join(extensionPath, entry);
+            try {
+                const stat = await fs.promises.stat(entryPath);
+                if (Date.now() - stat.mtimeMs > staleDownloadMs) {
+                    await fs.promises.rm(entryPath, { recursive: true, force: true });
+                }
+            } catch { /* best-effort */ }
+        }
     }
 
     private async downloadAndVerify(url: string, downloadPath: string): Promise<void> {
@@ -510,17 +633,28 @@ class EcaServerPathFinder {
         this._channel.appendLine(`Checksum OK (sha256 ${actualSha256})`);
     }
 
-    private async downloadLatestServer(serverPath: string, version: string) {
+    // Downloads and installs `version` in its own directory, returning the
+    // path of its binary.
+    private async downloadLatestServer(version: string): Promise<string> {
         const extensionPath = this._context.extensionPath;
         const artifactName = this.getArtifactName();
         const url = `https://github.com/editor-code-assistant/eca/releases/download/${version}/${artifactName}`;
+        const serverPath = this.getServerPath(version);
 
-        const downloadPath = path.join(extensionPath, artifactName);
+        await this.cleanupStaleDownloads(extensionPath);
 
-        this._channel.appendLine(`Downloading eca from ${url} to ${downloadPath}`);
-
+        let stageDir: string | undefined;
         try {
-            await this.cleanupStaleStageDirs(extensionPath);
+            // Download and extract in a dir of our own, so that windows
+            // downloading at the same time don't clobber each other's files.
+            // Inside the extension dir, so the binary can then be linked or
+            // renamed into place (same file system).
+            stageDir = await fs.promises.mkdtemp(
+                path.join(extensionPath, `${stageDirPrefix}${process.pid}-${Date.now()}-`));
+            const downloadPath = path.join(stageDir, artifactName);
+
+            this._channel.appendLine(`Downloading eca from ${url} to ${downloadPath}`);
+
             try {
                 await this.downloadAndVerify(url, downloadPath);
             } catch (e) {
@@ -529,25 +663,101 @@ class EcaServerPathFinder {
                 await this.downloadAndVerify(url, downloadPath);
             }
 
+            let stagedBinary = downloadPath;
             if (path.extname(downloadPath) === '.zip') {
-                // Staged extraction + verification + atomic swap; the old
-                // binary is only replaced by a fully verified new one.
-                await this.installServerBinary(downloadPath, serverPath);
+                // Staged extraction + verification before install.
+                stagedBinary = await this.extractServerBinary(
+                    downloadPath, path.join(stageDir, 'extract'), path.basename(serverPath));
             } else if (path.extname(serverPath) === '') {
                 // Non-zip artifact: the downloaded file is the server itself.
-                await fs.promises.chmod(serverPath, 0o775);
+                await fs.promises.chmod(stagedBinary, 0o775);
             }
-            // Cache the version only after download, verification and
-            // extraction all succeeded, otherwise a broken attempt would be
+            await this.installServerBinary(stagedBinary, serverPath);
+            // Point to the version only after download, verification and
+            // install all succeeded, otherwise a broken attempt would be
             // reused forever instead of re-downloaded on the next start.
-            this.writeVersionFile(version);
+            await this.writeVersionFile(version);
+            return serverPath;
         } catch (e) {
-            // Remove the zip so the next start re-downloads. The server
-            // binary itself is never partial anymore (staged + atomic
-            // rename), so an intact previous binary is left alone.
-            await fs.promises.rm(downloadPath, { force: true }).catch(() => { });
             throw new Error(`Error downloading eca from ${url}: ${e}`);
+        } finally {
+            if (stageDir) {
+                await fs.promises.rm(stageDir, { recursive: true, force: true }).catch(() => { });
+            }
         }
+    }
+
+    // Command lines of the running processes, or undefined when they can't
+    // be listed. Not on Windows, which refuses to delete a running binary
+    // anyway.
+    private runningCommands(): Promise<string[] | undefined> {
+        return new Promise((resolve) => {
+            // `-ww`: never truncate the command lines (e.g. to `$COLUMNS`).
+            cp.execFile('ps', ['-A', '-ww', '-o', 'args='],
+                { timeout: 5000, maxBuffer: 64 * 1024 * 1024 },
+                (err, stdout) => {
+                    if (err) {
+                        this._channel.appendLine(`Could not list running processes (${err})`);
+                        resolve(undefined);
+                    } else {
+                        resolve(stdout.split('\n').filter((line) => line.trim() !== ''));
+                    }
+                });
+        });
+    }
+
+    // Deletes `target` (a version dir or the legacy binary) unless a process
+    // runs it. `commands` undefined means unknown, so nothing gets deleted.
+    private async deleteUnlessRunning(target: string, isDir: boolean, commands?: string[]): Promise<void> {
+        if (process.platform === 'win32') {
+            // Windows refuses to delete a running binary.
+            await fs.promises.rm(target, { recursive: true, force: true }).catch(() => { });
+            return;
+        }
+        if (!commands || commandsRun(commands, isDir ? target + path.sep : target)) {
+            return;
+        }
+        await fs.promises.rm(target, { recursive: true, force: true });
+        this._channel.appendLine(`Deleted unused eca server ${target}`);
+    }
+
+    // Deletes the installed versions older than the current one, and the
+    // legacy binary, those no process runs. Never the newer versions: another
+    // window may be installing them. Never anything while the current
+    // version's binary is missing.
+    private async pruneOldServers(): Promise<void> {
+        const current = await this.readVersionFile();
+        if (!current || !(await pathExists(this.getServerPath(current)))) {
+            return;
+        }
+        const versionsDir = this.getVersionsDir();
+        const oldDirs: string[] = [];
+        for (const entry of await fs.promises.readdir(versionsDir, { withFileTypes: true })) {
+            const older = (compareVersions(entry.name, current) ?? 0) < 0;
+            if (entry.isDirectory() && older) {
+                oldDirs.push(path.join(versionsDir, entry.name));
+            }
+        }
+        const legacyPath = this.getLegacyServerPath();
+        const legacyExists = await pathExists(legacyPath);
+        if (oldDirs.length === 0 && !legacyExists) {
+            return;
+        }
+        // Listing processes is only worth it when there's something to delete.
+        const commands = process.platform === 'win32' ? undefined : await this.runningCommands();
+        for (const dir of oldDirs) {
+            await this.deleteUnlessRunning(dir, true, commands);
+        }
+        if (legacyExists) {
+            await this.deleteUnlessRunning(legacyPath, false, commands);
+        }
+    }
+
+    // Prunes in the background: it must never fail nor delay a server start.
+    private schedulePruneOldServers() {
+        this.pruneOldServers().catch((e) => {
+            this._channel.appendLine(`Could not delete old eca servers: ${e}`);
+        });
     }
 
     private async getLatestVersion(): Promise<string> {
@@ -567,10 +777,11 @@ class EcaServerPathFinder {
         return path.join(this._context.extensionPath, versionFileName);
     }
 
-    private async readVersionFile() {
+    private async readVersionFile(): Promise<string | undefined> {
         const filePath = this.getVersionFilePath();
         try {
-            return await fs.promises.readFile(filePath, 'utf8');
+            const version = (await fs.promises.readFile(filePath, 'utf8')).trim();
+            return version === '' ? undefined : version;
         } catch (e) {
             console.error('Could not read eca version file.', e);
         }
@@ -578,24 +789,35 @@ class EcaServerPathFinder {
 
     private async writeVersionFile(version: string) {
         const filePath = this.getVersionFilePath();
+        // Write + rename, so other windows never read a partial version.
+        const tempPath = `${filePath}.${process.pid}-${Date.now()}.tmp`;
         try {
-            fs.writeFileSync(filePath, version);
+            await fs.promises.writeFile(tempPath, version);
+            await fs.promises.rename(tempPath, filePath);
         } catch (e) {
             console.error('Could not write eca version file.', e);
+            await fs.promises.rm(tempPath, { force: true }).catch(() => { });
         }
-
     }
 
-    // Drops the cached version marker so the next find() re-downloads the
-    // server even if the binary file still exists. Used when the downloaded
-    // binary proves unusable at runtime (e.g. SIGKILLed by macOS for a broken
-    // code signature).
-    invalidateCache() {
+    // Drops the version marker so the next find() re-downloads the server,
+    // and deletes the current binary unless another process runs it. Used
+    // when the downloaded binary proves unusable at runtime (e.g. SIGKILLed
+    // by macOS for a broken code signature). Never rejects.
+    async invalidateCache(): Promise<void> {
         try {
-            fs.rmSync(this.getVersionFilePath(), { force: true });
-            fs.rmSync(this.getExtensionServerPath(), { force: true });
+            const current = await this.readVersionFile();
+            await fs.promises.rm(this.getVersionFilePath(), { force: true });
+            if (current && await pathExists(this.getServerPath(current))) {
+                const commands = process.platform === 'win32' ? undefined : await this.runningCommands();
+                await this.deleteUnlessRunning(this.getVersionDir(current), true, commands);
+            } else if (await pathExists(this.getLegacyServerPath())) {
+                const commands = process.platform === 'win32' ? undefined : await this.runningCommands();
+                await this.deleteUnlessRunning(this.getLegacyServerPath(), false, commands);
+            }
         } catch (e) {
             console.error('Could not invalidate eca server cache.', e);
+            this._channel.appendLine(`Could not invalidate eca server cache: ${e}`);
         }
     }
 
@@ -606,32 +828,31 @@ class EcaServerPathFinder {
             return customServerPath!;
         }
 
-        const serverPath = this.getExtensionServerPath();
         const latestVersion = await this.getLatestVersion();
         const currentVersion = await this.readVersionFile();
+        const installedPath = await this.getInstalledServerPath(currentVersion);
 
-        const exists = await fs.promises
-            .stat(serverPath)
-            .then(() => true)
-            .catch((err) => {
-                if (err.code !== 'ENOENT') {
-                    throw err;
-                }
-                return false;
-            });
-
-        if (latestVersion === '' && !exists) {
+        if (latestVersion === '' && !installedPath) {
             throw new Error('Could not fetch latest version of eca. Please check your internet connection and try again. You can also download eca manually and set the path in the vscode settings.');
         }
 
-        if (!exists || (latestVersion !== '' && currentVersion !== latestVersion)) {
-            await this.downloadLatestServer(serverPath, latestVersion);
+        let serverPath = installedPath;
+        if (!installedPath || (latestVersion !== '' && currentVersion !== latestVersion)) {
+            try {
+                serverPath = await this.downloadLatestServer(latestVersion);
+            } catch (e) {
+                if (!installedPath) {
+                    throw e;
+                }
+                // E.g. GitHub down mid-download: start what's installed.
+                this._channel.appendLine(`Could not update eca server to ${latestVersion} (${e}), using installed ${installedPath}`);
+            }
         }
 
-        return serverPath;
+        this.schedulePruneOldServers();
+        return serverPath!;
     }
 
 }
-
 
 export { EcaServer, EcaServerPathFinder };
